@@ -1,0 +1,103 @@
+export const DOWNLOAD_SERVER_URL = "http://localhost:8765";
+
+const JOB_STATUSES = [
+	"starting",
+	"downloading",
+	"processing",
+	"done",
+	"error",
+] as const;
+
+export type DownloadJobStatus = (typeof JOB_STATUSES)[number];
+
+export interface DownloadJobState {
+	status: DownloadJobStatus;
+	percent: number;
+	title: string;
+	error?: string;
+	errorCode?: "YTDLP_NOT_FOUND" | "DOWNLOAD_FAILED";
+}
+
+export interface DownloadServerHealth {
+	ok: boolean;
+	ytdlp: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function isJobStatus(value: unknown): value is DownloadJobStatus {
+	return (
+		typeof value === "string" &&
+		(JOB_STATUSES as readonly string[]).includes(value)
+	);
+}
+
+export async function checkHealth(): Promise<DownloadServerHealth | null> {
+	try {
+		const response = await fetch(`${DOWNLOAD_SERVER_URL}/health`, {
+			signal: AbortSignal.timeout(1500),
+		});
+		if (!response.ok) return null;
+		const data: unknown = await response.json();
+		if (!isRecord(data)) return null;
+		return { ok: data.ok === true, ytdlp: data.ytdlp === true };
+	} catch {
+		return null;
+	}
+}
+
+export async function startJob({ url }: { url: string }): Promise<string> {
+	const response = await fetch(`${DOWNLOAD_SERVER_URL}/jobs`, {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({ url }),
+	});
+	const data: unknown = await response.json();
+	const body = isRecord(data) ? data : {};
+	if (!response.ok || typeof body.id !== "string") {
+		throw new Error(
+			typeof body.error === "string" ? body.error : "Failed to start download",
+		);
+	}
+	return body.id;
+}
+
+export async function getJob({
+	id,
+}: {
+	id: string;
+}): Promise<DownloadJobState> {
+	const response = await fetch(`${DOWNLOAD_SERVER_URL}/jobs/${id}`);
+	if (!response.ok) {
+		throw new Error("Download job not found");
+	}
+	const data: unknown = await response.json();
+	if (!isRecord(data) || !isJobStatus(data.status)) {
+		throw new Error("Malformed job state from download server");
+	}
+	return {
+		status: data.status,
+		percent: typeof data.percent === "number" ? data.percent : 0,
+		title: typeof data.title === "string" ? data.title : "",
+		...(typeof data.error === "string" && { error: data.error }),
+		...((data.errorCode === "YTDLP_NOT_FOUND" ||
+			data.errorCode === "DOWNLOAD_FAILED") && {
+			errorCode: data.errorCode,
+		}),
+	};
+}
+
+export async function fetchJobFile({ id }: { id: string }): Promise<Blob> {
+	const response = await fetch(`${DOWNLOAD_SERVER_URL}/jobs/${id}/file`);
+	if (!response.ok) {
+		throw new Error("Failed to fetch downloaded file");
+	}
+	return response.blob();
+}
+
+export function sanitizeFileName({ name }: { name: string }): string {
+	const cleaned = name.replace(/[\\/:*?"<>|]/g, "").trim();
+	return cleaned.length > 0 ? cleaned : "download";
+}

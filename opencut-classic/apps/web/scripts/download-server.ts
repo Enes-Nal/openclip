@@ -1,0 +1,302 @@
+/**
+ * Local companion server for "Download from URL" in the media panel.
+ *
+ * yt-dlp is a native binary the browser can't run, so this tiny Bun server
+ * exposes it as a job API on localhost:
+ *
+ *   GET  /health        -> { ok: true, ytdlp: boolean }
+ *   POST /jobs { url }  -> { id }
+ *   GET  /jobs/:id      -> { status, percent, title, error?, errorCode? }
+ *   GET  /jobs/:id/file -> finished MP4
+ *
+ * Start with: bun run download-server (requires yt-dlp on PATH)
+ */
+import { mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseProgressLine } from "./download/parse";
+
+const PORT = 8765;
+const DOWNLOADS_DIR = join(tmpdir(), "opencut-downloads");
+const YTDLP_FORMAT =
+	"bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best";
+
+type JobStatus = "starting" | "downloading" | "processing" | "done" | "error";
+
+interface Job {
+	id: string;
+	url: string;
+	status: JobStatus;
+	percent: number;
+	title: string;
+	error?: string;
+	errorCode?: "YTDLP_NOT_FOUND" | "DOWNLOAD_FAILED";
+	path: string;
+}
+
+const jobs = new Map<string, Job>();
+
+function jobFilePath({ id }: { id: string }): string {
+	return join(DOWNLOADS_DIR, `${id}.mp4`);
+}
+
+function isSpawnMissingBinaryError(error: unknown): boolean {
+	return (
+		error instanceof Error &&
+		("code" in error
+			? (error as { code?: string }).code === "ENOENT"
+			: /no such file|not found|ENOENT/i.test(error.message))
+	);
+}
+
+async function checkYtdlp(): Promise<boolean> {
+	try {
+		const proc = Bun.spawn(["yt-dlp", "--version"], {
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		return (await proc.exited) === 0;
+	} catch {
+		return false;
+	}
+}
+
+async function fetchTitle({ url }: { url: string }): Promise<string> {
+	try {
+		const proc = Bun.spawn(
+			["yt-dlp", "--skip-download", "--no-playlist", "--print", "title", url],
+			{ stdout: "pipe", stderr: "ignore" },
+		);
+		const timeout = setTimeout(() => proc.kill(), 15_000);
+		const output = await new Response(proc.stdout).text();
+		clearTimeout(timeout);
+		return output.trim().split("\n")[0] ?? "";
+	} catch {
+		return "";
+	}
+}
+
+async function runDownload({ job }: { job: Job }): Promise<void> {
+	mkdirSync(DOWNLOADS_DIR, { recursive: true });
+
+	fetchTitle({ url: job.url }).then((title) => {
+		job.title = title;
+	});
+
+	let proc: ReturnType<typeof Bun.spawn>;
+	try {
+		proc = Bun.spawn(
+			[
+				"yt-dlp",
+				"--format",
+				YTDLP_FORMAT,
+				"--merge-output-format",
+				"mp4",
+				"--no-playlist",
+				"--newline",
+				"--output",
+				job.path,
+				job.url,
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+	} catch (error) {
+		job.status = "error";
+		if (isSpawnMissingBinaryError(error)) {
+			job.errorCode = "YTDLP_NOT_FOUND";
+			job.error = "yt-dlp was not found on PATH.";
+		} else {
+			job.errorCode = "DOWNLOAD_FAILED";
+			job.error = error instanceof Error ? error.message : String(error);
+		}
+		return;
+	}
+
+	const outputLines: string[] = [];
+	const decoder = new TextDecoder();
+	let pending = "";
+
+	const consume = async (stream: ReadableStream<Uint8Array> | null) => {
+		if (!stream) return;
+		const reader = stream.getReader();
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			pending += decoder.decode(value, { stream: true });
+			const lines = pending.split("\n");
+			pending = lines.pop() ?? "";
+			for (const rawLine of lines) {
+				const line = rawLine.trim();
+				if (!line) continue;
+				outputLines.push(line);
+				const progress = parseProgressLine({ line });
+				if (progress) {
+					job.status = "downloading";
+					job.percent = progress.percent;
+					if (progress.percent >= 100) {
+						job.status = "processing";
+					}
+				}
+			}
+		}
+	};
+
+	await Promise.all([
+		consume(proc.stdout as ReadableStream<Uint8Array>),
+		consume(proc.stderr as ReadableStream<Uint8Array>),
+	]);
+	const exitCode = await proc.exited;
+
+	if (exitCode !== 0) {
+		job.status = "error";
+		job.errorCode = "DOWNLOAD_FAILED";
+		job.error = `yt-dlp exited with code ${exitCode}\n${outputLines
+			.slice(-20)
+			.join("\n")}`;
+		return;
+	}
+
+	if (!(await Bun.file(job.path).exists())) {
+		job.status = "error";
+		job.errorCode = "DOWNLOAD_FAILED";
+		job.error = "yt-dlp finished but no output file was produced.";
+		return;
+	}
+
+	job.percent = 100;
+	job.status = "done";
+}
+
+function corsHeaders({ request }: { request: Request }): HeadersInit {
+	const origin = request.headers.get("origin") ?? "";
+	const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+	return {
+		"Access-Control-Allow-Origin": isLocal ? origin : "null",
+		"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+		"Access-Control-Allow-Headers": "Content-Type",
+	};
+}
+
+function json({
+	request,
+	body,
+	status = 200,
+}: {
+	request: Request;
+	body: unknown;
+	status?: number;
+}): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: {
+			"Content-Type": "application/json",
+			...corsHeaders({ request }),
+		},
+	});
+}
+
+function isValidHttpUrl({ url }: { url: string }): boolean {
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === "http:" || parsed.protocol === "https:";
+	} catch {
+		return false;
+	}
+}
+
+const server = Bun.serve({
+	port: PORT,
+	async fetch(request) {
+		const { pathname } = new URL(request.url);
+
+		if (request.method === "OPTIONS") {
+			return new Response(null, {
+				status: 204,
+				headers: corsHeaders({ request }),
+			});
+		}
+
+		if (request.method === "GET" && pathname === "/health") {
+			return json({
+				request,
+				body: { ok: true, ytdlp: await checkYtdlp() },
+			});
+		}
+
+		if (request.method === "POST" && pathname === "/jobs") {
+			let url: unknown;
+			try {
+				({ url } = (await request.json()) as { url?: unknown });
+			} catch {
+				return json({ request, body: { error: "Invalid JSON" }, status: 400 });
+			}
+			if (typeof url !== "string" || !isValidHttpUrl({ url })) {
+				return json({
+					request,
+					body: { error: "A valid http(s) URL is required" },
+					status: 400,
+				});
+			}
+
+			const id = crypto.randomUUID();
+			const job: Job = {
+				id,
+				url,
+				status: "starting",
+				percent: 0,
+				title: "",
+				path: jobFilePath({ id }),
+			};
+			jobs.set(id, job);
+			runDownload({ job });
+			return json({ request, body: { id }, status: 201 });
+		}
+
+		const jobMatch = pathname.match(/^\/jobs\/([\w-]+)(\/file)?$/);
+		if (request.method === "GET" && jobMatch) {
+			const job = jobs.get(jobMatch[1]);
+			if (!job) {
+				return json({ request, body: { error: "Unknown job" }, status: 404 });
+			}
+
+			if (jobMatch[2] === "/file") {
+				if (job.status !== "done") {
+					return json({
+						request,
+						body: { error: "Job is not finished" },
+						status: 409,
+					});
+				}
+				return new Response(Bun.file(job.path), {
+					headers: {
+						"Content-Type": "video/mp4",
+						...corsHeaders({ request }),
+					},
+				});
+			}
+
+			return json({
+				request,
+				body: {
+					status: job.status,
+					percent: job.percent,
+					title: job.title,
+					...(job.error !== undefined && { error: job.error }),
+					...(job.errorCode !== undefined && { errorCode: job.errorCode }),
+				},
+			});
+		}
+
+		return json({ request, body: { error: "Not found" }, status: 404 });
+	},
+});
+
+console.log(`[download-server] listening on http://localhost:${server.port}`);
+console.log(`[download-server] downloads dir: ${DOWNLOADS_DIR}`);
+checkYtdlp().then((ok) => {
+	if (!ok) {
+		console.warn(
+			"[download-server] WARNING: yt-dlp not found on PATH. Install it (e.g. `brew install yt-dlp`) before downloading.",
+		);
+	}
+});

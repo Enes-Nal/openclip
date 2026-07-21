@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Start the OpenCut editor and the yt-dlp download server together.
+# Ctrl+C stops both.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+web_dir="$repo_root/apps/web"
+
+cd "$web_dir"
+
+# Ensure the editor can boot: next dev needs .env.local.
+if [[ ! -f .env.local ]]; then
+  echo "[dev] apps/web/.env.local missing — copying from .env.example"
+  cp .env.example .env.local
+fi
+
+# Install deps on first run.
+if [[ ! -d node_modules ]]; then
+  echo "[dev] Installing dependencies…"
+  (cd "$repo_root" && bun install)
+fi
+
+download_pid=""
+cleanup() {
+  echo ""
+  echo "[dev] Shutting down…"
+  [[ -n "$download_pid" ]] && kill "$download_pid" 2>/dev/null || true
+  wait 2>/dev/null || true
+}
+trap cleanup INT TERM EXIT
+
+echo "[dev] Starting download server on http://localhost:8765"
+bun scripts/download-server.ts &
+download_pid="$!"
+
+# Editor runs in the foreground; Ctrl+C stops it and cleanup() stops the
+# download server too.
+echo "[dev] Starting editor on http://localhost:3000"
+bun run dev

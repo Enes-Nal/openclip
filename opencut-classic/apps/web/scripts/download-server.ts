@@ -61,6 +61,18 @@ async function checkYtdlp(): Promise<boolean> {
 	}
 }
 
+// Spawning yt-dlp costs ~1.6s on Windows (the .exe self-extracts), which blows
+// the 1.5s timeout the client puts on /health. Whether the binary exists can't
+// change while the server runs, so probe once and reuse the answer.
+let ytdlpProbe: Promise<boolean> | null = null;
+
+function checkYtdlpCached(): Promise<boolean> {
+	if (!ytdlpProbe) {
+		ytdlpProbe = checkYtdlp();
+	}
+	return ytdlpProbe;
+}
+
 async function fetchTitle({ url }: { url: string }): Promise<string> {
 	try {
 		const proc = Bun.spawn(
@@ -219,7 +231,7 @@ const server = Bun.serve({
 		if (request.method === "GET" && pathname === "/health") {
 			return json({
 				request,
-				body: { ok: true, ytdlp: await checkYtdlp() },
+				body: { ok: true, ytdlp: await checkYtdlpCached() },
 			});
 		}
 
@@ -293,7 +305,7 @@ const server = Bun.serve({
 
 console.log(`[download-server] listening on http://localhost:${server.port}`);
 console.log(`[download-server] downloads dir: ${DOWNLOADS_DIR}`);
-checkYtdlp().then((ok) => {
+checkYtdlpCached().then((ok) => {
 	if (!ok) {
 		console.warn(
 			"[download-server] WARNING: yt-dlp not found on PATH. Install it (e.g. `brew install yt-dlp`) before downloading.",

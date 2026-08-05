@@ -1,0 +1,10 @@
+{
+  "name": "Podcast",
+  "format": "9:16",
+  "canvas": { "width": 1080, "height": 1920 },
+  "layers": [
+    { "id": "video", "type": "video", "x": 0, "y": 0,    "width": 1080, "height": 1920, "fit": "cover" },
+    { "id": "bar",   "type": "shape", "x": 0, "y": 1400,  "width": 1080, "height": 520,  "fill": "#000000", "opacity": 0.82 },
+    { "id": "title", "type": "text", "role": "title", "x": 40, "y": 1440, "width": 1000, "text": "{title}", "font_size": 68, "fill": "#ffffff", "stroke": "#000000", "stroke_width": 5, "text_align": "center" }
+  ]
+}

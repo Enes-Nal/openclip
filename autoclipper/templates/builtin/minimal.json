@@ -1,0 +1,10 @@
+{
+  "name": "Minimal",
+  "format": "9:16",
+  "canvas": { "width": 1080, "height": 1920 },
+  "layers": [
+    { "id": "bg",    "type": "shape", "x": 0, "y": 0,   "width": 1080, "height": 1920, "fill": "#000000", "opacity": 1.0 },
+    { "id": "video", "type": "video", "x": 54, "y": 480, "width": 972,  "height": 960,  "fit": "contain" },
+    { "id": "title", "type": "text", "role": "title", "x": 40, "y": 120, "width": 1000, "text": "{title}", "font_size": 60, "fill": "#ffffff", "stroke": "#000000", "stroke_width": 3, "text_align": "center" }
+  ]
+}

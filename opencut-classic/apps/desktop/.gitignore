@@ -1,0 +1,5 @@
+# Tauri-generated schemas / context
+/gen
+
+# Generated app icons (produced by `cargo tauri icon app-icon.png`)
+/icons

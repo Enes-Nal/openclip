@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenClip</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #0b0b0f;
+        color: #e7e7ea;
+        font-family:
+          ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+      }
+      .card {
+        max-width: 460px;
+        padding: 2rem;
+        line-height: 1.6;
+      }
+      h1 {
+        font-size: 1.4rem;
+        margin: 0 0 0.75rem;
+      }
+      code {
+        background: #1c1c24;
+        padding: 0.15rem 0.4rem;
+        border-radius: 6px;
+        font-size: 0.9em;
+      }
+      .muted {
+        color: #9a9aa4;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>OpenClip</h1>
+      <p>
+        This is the production placeholder shell. The editor UI is a Next.js
+        server app, so a packaged build needs the web server running.
+      </p>
+      <p class="muted">
+        For development, launch with <code>bun run dev:desktop</code> — the
+        native window loads the editor from the local dev server, and the Rust
+        backend serves the yt-dlp download API on port 8765.
+      </p>
+      <p class="muted">
+        Bundling the Next server as a sidecar for a standalone
+        <code>.exe</code> is the next milestone.
+      </p>
+    </div>
+  </body>
+</html>

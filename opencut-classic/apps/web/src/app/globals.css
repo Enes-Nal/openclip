@@ -289,3 +289,94 @@
     @apply bg-background text-foreground;
   }
 }
+
+/* ---------------------------------------------------------------------------
+ * Native desktop (Tauri) custom title bar.
+ * The `.tauri` class is added to <html> only when running inside the native
+ * app, so none of this affects the browser build.
+ * ------------------------------------------------------------------------- */
+:root {
+  --titlebar-h: 32px;
+}
+
+/* Reserve space so the fixed bar never covers page content. Full-height pages
+ * use h-screen / min-h-screen (100vh); shrink those by the bar height. */
+html.tauri body {
+  padding-top: var(--titlebar-h);
+}
+
+/* Hide the chunky viewport scrollbar in the native app (it looks out of place
+ * in a desktop window). Inner scroll areas — media library, panels — keep
+ * their own scrollbars since this only targets the root element. Scrolling
+ * still works via wheel/trackpad. */
+html.tauri {
+  scrollbar-width: none;
+}
+html.tauri::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+html.tauri .h-screen {
+  height: calc(100vh - var(--titlebar-h)) !important;
+}
+html.tauri .min-h-screen {
+  min-height: calc(100vh - var(--titlebar-h)) !important;
+}
+html.tauri .max-h-screen {
+  max-height: calc(100vh - var(--titlebar-h)) !important;
+}
+
+.tauri-titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--titlebar-h);
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tauri-titlebar__title {
+  padding-left: 12px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--foreground);
+  opacity: 0.6;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+.tauri-titlebar__controls {
+  display: flex;
+  height: 100%;
+}
+
+.tauri-titlebar__btn {
+  width: 46px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  opacity: 0.85;
+  cursor: default;
+}
+.tauri-titlebar__btn:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+.tauri-titlebar__btn--close:hover {
+  opacity: 1;
+  color: #fff;
+  background: #e81123;
+}

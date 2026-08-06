@@ -317,6 +317,24 @@ html.tauri::-webkit-scrollbar {
   height: 0;
   display: none;
 }
+
+/* App-like feel: don't let clicks/drags select the UI chrome (which flashes the
+ * purple selection color). Real text fields stay selectable so renaming, the
+ * text tool, and inputs keep working. */
+html.tauri,
+html.tauri * {
+  -webkit-user-select: none;
+  user-select: none;
+}
+html.tauri input,
+html.tauri textarea,
+html.tauri [contenteditable="true"],
+html.tauri [contenteditable=""],
+html.tauri .select-text,
+html.tauri .select-text * {
+  -webkit-user-select: text;
+  user-select: text;
+}
 html.tauri .h-screen {
   height: calc(100vh - var(--titlebar-h)) !important;
 }

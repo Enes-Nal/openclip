@@ -14,10 +14,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Textarea } from "@/components/ui/textarea";
+import { requestAutoExport } from "@/export/auto-export";
 import { useEditor } from "@/editor/use-editor";
 import {
 	fetchJobFile,
 	getJob,
+	rewriteTitle,
 	sanitizeFileName,
 	startJob,
 } from "@/media/download/client";
@@ -32,6 +34,8 @@ const POLL_INTERVAL_MS = 500;
 type Phase =
 	| { kind: "idle" }
 	| { kind: "downloading"; percent: number; title: string }
+	| { kind: "rewriting"; title: string }
+	| { kind: "review"; file: File; title: string; fellBack: boolean }
 	| { kind: "creating" }
 	| { kind: "error"; message: string };
 
@@ -52,7 +56,10 @@ export function TemplateApplyDialog({
 	const videoAssets = mediaAssets.filter(
 		(asset) => asset.type === "video" && !asset.ephemeral,
 	);
-	const busy = phase.kind === "downloading" || phase.kind === "creating";
+	const busy =
+		phase.kind === "downloading" ||
+		phase.kind === "rewriting" ||
+		phase.kind === "creating";
 
 	const close = () => {
 		if (busy) return;
@@ -140,34 +147,67 @@ export function TemplateApplyDialog({
 				return;
 			}
 
-			setPhase({ kind: "creating" });
+			// The server fetches the title asynchronously, so it's often not ready
+			// the instant the download completes. Wait briefly for it to populate
+			// (the whole caption flow depends on having the real title).
+			let title = state.title;
+			for (let attempt = 0; attempt < 12 && !title; attempt++) {
+				await new Promise((resolve) => setTimeout(resolve, 400));
+				try {
+					title = (await getJob({ id: jobId })).title;
+				} catch {
+					break;
+				}
+			}
+			if (!title) title = "Download";
+
+			// Fetch the file, then rewrite the title into a caption for review.
+			let file: File;
 			try {
-				const title = state.title || "Download";
 				const blob = await fetchJobFile({ id: jobId });
-				const file = new File(
-					[blob],
-					`${sanitizeFileName({ name: title })}.mp4`,
-					{ type: "video/mp4" },
-				);
-				const projectId = await createProjectFromTemplateFile({
-					template,
-					file,
-					title,
-					caption,
+				file = new File([blob], `${sanitizeFileName({ name: title })}.mp4`, {
+					type: "video/mp4",
 				});
-				toast.success(`Project created from "${template.name}"`);
-				openProject(projectId);
 			} catch (error) {
 				setPhase({
 					kind: "error",
 					message:
 						error instanceof Error
 							? error.message
-							: "Failed to create project",
+							: "Failed to fetch the downloaded file",
 				});
+				return;
 			}
+
+			setPhase({ kind: "rewriting", title });
+			const { caption: rewritten, fellBack } = await rewriteTitle({ title });
+			setCaption(rewritten);
+			setPhase({ kind: "review", file, title, fellBack });
 		};
 		setTimeout(poll, POLL_INTERVAL_MS);
+	};
+
+	const applyFromReview = async ({ exportAfter }: { exportAfter: boolean }) => {
+		if (!template || phase.kind !== "review") return;
+		const { file, title } = phase;
+		setPhase({ kind: "creating" });
+		try {
+			const projectId = await createProjectFromTemplateFile({
+				template,
+				file,
+				title,
+				caption,
+			});
+			if (exportAfter) requestAutoExport({ projectId });
+			toast.success(`Project created from "${template.name}"`);
+			openProject(projectId);
+		} catch (error) {
+			setPhase({
+				kind: "error",
+				message:
+					error instanceof Error ? error.message : "Failed to create project",
+			});
+		}
 	};
 
 	return (
@@ -194,8 +234,62 @@ export function TemplateApplyDialog({
 								</span>
 							</div>
 						</div>
+					) : phase.kind === "rewriting" ? (
+						<div className="flex flex-col gap-1.5">
+							<span className="truncate text-sm font-medium">{phase.title}</span>
+							<p className="text-xs text-muted-foreground">
+								Rewriting the title into your caption style…
+							</p>
+						</div>
 					) : phase.kind === "creating" ? (
 						<p className="text-sm text-muted-foreground">Creating project…</p>
+					) : phase.kind === "review" ? (
+						<div className="flex flex-col gap-3">
+							<div className="flex flex-col gap-1">
+								<span className="text-xs font-medium text-muted-foreground">
+									Original title
+								</span>
+								<span className="truncate text-xs text-muted-foreground/80">
+									{phase.title}
+								</span>
+							</div>
+
+							<div className="flex flex-col gap-2">
+								<span className="text-xs font-medium text-muted-foreground">
+									Caption {phase.fellBack ? "" : "(AI rewritten — edit as needed)"}
+								</span>
+								<Textarea
+									value={caption}
+									onChange={(event) => setCaption(event.target.value)}
+									rows={2}
+									className="min-h-0 resize-none px-2 py-1.5 text-xs"
+								/>
+								{phase.fellBack && (
+									<p className="text-[0.7rem] text-muted-foreground">
+										AI rewrite unavailable — using the original title. Install
+										Codex and run <code>codex login</code> to enable it.
+									</p>
+								)}
+							</div>
+
+							<div className="flex gap-2">
+								<Button
+									size="sm"
+									variant="outline"
+									className="h-8 flex-1"
+									onClick={() => applyFromReview({ exportAfter: false })}
+								>
+									Apply
+								</Button>
+								<Button
+									size="sm"
+									className="h-8 flex-1"
+									onClick={() => applyFromReview({ exportAfter: true })}
+								>
+									Apply & Export
+								</Button>
+							</div>
+						</div>
 					) : (
 						<>
 							<div className="flex flex-col gap-2">
@@ -234,6 +328,10 @@ export function TemplateApplyDialog({
 										Download
 									</Button>
 								</div>
+								<p className="text-[0.7rem] text-muted-foreground">
+									The title is fetched and rewritten into your caption style for
+									review before export.
+								</p>
 							</div>
 
 							{videoAssets.length > 0 && (

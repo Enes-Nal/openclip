@@ -1,6 +1,14 @@
 "use client";
 
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+
+/** Routes the desktop app is allowed to show. Everything else (marketing,
+ * legal, blog, etc.) redirects here — the native app is editor-only. */
+const DESKTOP_HOME = "/projects";
+function isAllowedDesktopRoute(pathname: string): boolean {
+  return pathname === "/projects" || pathname.startsWith("/editor");
+}
 
 /**
  * Custom window title bar for the native (Tauri) desktop app.
@@ -23,6 +31,16 @@ async function getWindow() {
 export function TauriTitlebar() {
   const [show, setShow] = useState(false);
   const [maximized, setMaximized] = useState(false);
+  const pathname = usePathname();
+  const router = useRouter();
+
+  // Keep the native app editor-only: bounce any marketing/legal route home.
+  useEffect(() => {
+    if (!isTauri()) return;
+    if (!isAllowedDesktopRoute(pathname)) {
+      router.replace(DESKTOP_HOME);
+    }
+  }, [pathname, router]);
 
   useEffect(() => {
     if (!isTauri()) return;

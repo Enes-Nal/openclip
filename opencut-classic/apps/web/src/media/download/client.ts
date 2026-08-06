@@ -97,6 +97,39 @@ export async function fetchJobFile({ id }: { id: string }): Promise<Blob> {
 	return response.blob();
 }
 
+export interface RewriteResult {
+	caption: string;
+	/** True when the caption is just the original title (Codex unavailable). */
+	fellBack: boolean;
+}
+
+/**
+ * Rewrite a raw video title into a short caption via Codex on the server.
+ * Never throws: if the server or Codex is unavailable it falls back to the
+ * original title so the template flow is never blocked by the AI step.
+ */
+export async function rewriteTitle({
+	title,
+}: {
+	title: string;
+}): Promise<RewriteResult> {
+	try {
+		const response = await fetch(`${DOWNLOAD_SERVER_URL}/rewrite`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title }),
+		});
+		const data: unknown = await response.json();
+		const body = isRecord(data) ? data : {};
+		if (response.ok && typeof body.caption === "string" && body.caption) {
+			return { caption: body.caption, fellBack: false };
+		}
+	} catch {
+		// fall through to the fallback below
+	}
+	return { caption: title, fellBack: true };
+}
+
 export function sanitizeFileName({ name }: { name: string }): string {
 	const cleaned = name.replace(/[\\/:*?"<>|]/g, "").trim();
 	return cleaned.length > 0 ? cleaned : "download";

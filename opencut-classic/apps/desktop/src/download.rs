@@ -8,6 +8,11 @@
 //!   POST /jobs { url }   -> { id }
 //!   GET  /jobs/:id       -> { status, percent, title, error?, errorCode? }
 //!   GET  /jobs/:id/file  -> finished MP4
+//!   POST /rewrite { title } -> { caption } | { error, errorCode }
+//!
+//! `/rewrite` shells out to the Codex CLI (signed in with the user's ChatGPT
+//! account) to turn a raw video title into a short caption in the user's style.
+//! The style guide lives in a user-editable file (see `load_style`).
 //!
 //! Bundling this into the native process means one app instead of a separate
 //! Bun sidecar, and gives us a Rust home for future native work (e.g. a Chrome
@@ -46,6 +51,28 @@ fn ytdlp() -> Command {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// The Codex CLI, used to rewrite titles into captions. On Windows it is
+/// usually installed as `codex.cmd`; `Command::new("codex")` resolves either.
+fn codex() -> Command {
+    let mut cmd = Command::new(codex_bin());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Overridable so the binary name/path can be pointed elsewhere without a
+/// rebuild. On Windows the npm install ships `codex.cmd` (no `codex.exe`), and
+/// Rust only runs `.cmd` when the extension is explicit, so default to that.
+fn codex_bin() -> String {
+    std::env::var("OPENCUT_CODEX_BIN").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "codex.cmd".to_string()
+        } else {
+            "codex".to_string()
+        }
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -111,6 +138,7 @@ async fn run_server() {
         .route("/jobs", post(create_job).options(preflight))
         .route("/jobs/:id", get(get_job).options(preflight))
         .route("/jobs/:id/file", get(get_job_file).options(preflight))
+        .route("/rewrite", post(rewrite).options(preflight))
         .with_state(state);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], PORT));
@@ -255,6 +283,168 @@ async fn preflight(headers: HeaderMap) -> Response {
     *response.status_mut() = StatusCode::NO_CONTENT;
     apply_cors(response.headers_mut(), &headers);
     response
+}
+
+#[derive(serde::Deserialize)]
+struct RewriteBody {
+    title: Option<String>,
+}
+
+async fn rewrite(headers: HeaderMap, body: String) -> Response {
+    let parsed = match serde_json::from_str::<RewriteBody>(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return cors_json(&headers, StatusCode::BAD_REQUEST, json!({ "error": "Invalid JSON" }));
+        }
+    };
+
+    let title = parsed.title.unwrap_or_default();
+    let title = title.trim();
+    if title.is_empty() {
+        return cors_json(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "A non-empty title is required" }),
+        );
+    }
+
+    match rewrite_caption(title).await {
+        Ok(caption) => cors_json(&headers, StatusCode::OK, json!({ "caption": caption })),
+        Err(RewriteError::NotFound) => cors_json(
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": "Codex CLI not found. Install it and run `codex login`.",
+                "errorCode": "CODEX_NOT_FOUND",
+            }),
+        ),
+        Err(RewriteError::Failed(message)) => cors_json(
+            &headers,
+            StatusCode::BAD_GATEWAY,
+            json!({ "error": message, "errorCode": "REWRITE_FAILED" }),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codex caption rewriting
+// ---------------------------------------------------------------------------
+
+/// Compile-time default; also seeded to the user-editable file on first run.
+const DEFAULT_STYLE: &str = include_str!("../style.md");
+
+enum RewriteError {
+    /// The `codex` binary isn't on PATH.
+    NotFound,
+    /// Codex ran but failed, timed out, or produced nothing usable.
+    Failed(String),
+}
+
+/// Resolve the user-editable style file. `OPENCUT_STYLE_PATH` wins; otherwise
+/// `<home>/.opencut/style.md`, seeded from `DEFAULT_STYLE` on first read.
+fn style_file_path() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("OPENCUT_STYLE_PATH") {
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    Some(PathBuf::from(home).join(".opencut").join("style.md"))
+}
+
+/// Read the style guide, seeding the default the first time. Falls back to the
+/// embedded default if anything goes wrong so a rewrite never hard-fails here.
+async fn load_style() -> String {
+    let Some(path) = style_file_path() else {
+        return DEFAULT_STYLE.to_string();
+    };
+    if let Ok(existing) = tokio::fs::read_to_string(&path).await {
+        return existing;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let _ = tokio::fs::write(&path, DEFAULT_STYLE).await;
+    DEFAULT_STYLE.to_string()
+}
+
+async fn rewrite_caption(title: &str) -> Result<String, RewriteError> {
+    let style = load_style().await;
+    let prompt = format!("{style}\n\nTitle: {title}");
+
+    // Codex writes its final message to `--output-last-message`, which is far
+    // more reliable than scraping stdout. We feed the prompt over stdin (no
+    // command-line escaping to worry about) and run read-only in a temp dir so
+    // it never touches the project. `--ephemeral` skips session persistence.
+    let out_path =
+        std::env::temp_dir().join(format!("opencut-caption-{}.txt", uuid::Uuid::new_v4()));
+
+    let spawned = codex()
+        .arg("exec")
+        .arg("--skip-git-repo-check")
+        .arg("--sandbox")
+        .arg("read-only")
+        .arg("--ephemeral")
+        .arg("--output-last-message")
+        .arg(&out_path)
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RewriteError::NotFound);
+        }
+        Err(err) => return Err(RewriteError::Failed(err.to_string())),
+    };
+
+    // Write the prompt, then close stdin so Codex stops waiting for input.
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = match tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()).await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            return Err(RewriteError::Failed(err.to_string()));
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&out_path).await;
+            return Err(RewriteError::Failed("Codex timed out".into()));
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr.lines().rev().take(5).collect::<Vec<_>>();
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let _ = tokio::fs::remove_file(&out_path).await;
+        return Err(RewriteError::Failed(format!(
+            "Codex exited unsuccessfully.\n{tail}"
+        )));
+    }
+
+    let raw = tokio::fs::read_to_string(&out_path).await.unwrap_or_default();
+    let _ = tokio::fs::remove_file(&out_path).await;
+    let caption = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim()
+        .to_string();
+
+    if caption.is_empty() {
+        return Err(RewriteError::Failed("Codex returned an empty caption".into()));
+    }
+    Ok(caption)
 }
 
 // ---------------------------------------------------------------------------

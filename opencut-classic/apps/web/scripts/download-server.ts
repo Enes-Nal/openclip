@@ -8,12 +8,16 @@
  *   POST /jobs { url }  -> { id }
  *   GET  /jobs/:id      -> { status, percent, title, error?, errorCode? }
  *   GET  /jobs/:id/file -> finished MP4
+ *   POST /rewrite { title } -> { caption } | { error, errorCode }
+ *
+ * `/rewrite` shells out to the Codex CLI (signed in with the user's ChatGPT
+ * account) to turn a raw video title into a short caption in the user's style.
  *
  * Start with: bun run download-server (requires yt-dlp on PATH)
  */
-import { mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { parseProgressLine } from "./download/parse";
 
 const PORT = 8765;
@@ -86,6 +90,136 @@ async function fetchTitle({ url }: { url: string }): Promise<string> {
 	} catch {
 		return "";
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Codex caption rewriting (mirror of the Rust server's /rewrite)
+// ---------------------------------------------------------------------------
+
+/** Repo default; also seeded to the user-editable file on first run. */
+const DEFAULT_STYLE = (() => {
+	try {
+		return readFileSync(
+			join(import.meta.dir, "..", "..", "desktop", "style.md"),
+			"utf8",
+		);
+	} catch {
+		return "Rewrite the title into a short caption. Output ONLY the caption text.\n";
+	}
+})();
+
+function styleFilePath(): string {
+	return process.env.OPENCUT_STYLE_PATH || join(homedir(), ".opencut", "style.md");
+}
+
+function loadStyle(): string {
+	const path = styleFilePath();
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		try {
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, DEFAULT_STYLE);
+		} catch {
+			// best-effort seed; fall back to the embedded default below
+		}
+		return DEFAULT_STYLE;
+	}
+}
+
+// npm ships `codex.cmd` on Windows (no `codex.exe`); prefer it there.
+const CODEX_BIN =
+	process.env.OPENCUT_CODEX_BIN ||
+	(process.platform === "win32" ? "codex.cmd" : "codex");
+
+async function rewriteCaption({
+	title,
+}: {
+	title: string;
+}): Promise<{ caption?: string; error?: string; errorCode?: string }> {
+	const prompt = `${loadStyle()}\n\nTitle: ${title}`;
+	// Codex writes its final message here — more reliable than scraping stdout.
+	const outPath = join(tmpdir(), `opencut-caption-${crypto.randomUUID()}.txt`);
+
+	let proc: ReturnType<typeof Bun.spawn>;
+	try {
+		proc = Bun.spawn(
+			[
+				CODEX_BIN,
+				"exec",
+				"--skip-git-repo-check",
+				"--sandbox",
+				"read-only",
+				"--ephemeral",
+				"--output-last-message",
+				outPath,
+			],
+			{ cwd: tmpdir(), stdin: "pipe", stdout: "ignore", stderr: "pipe" },
+		);
+	} catch (error) {
+		if (isSpawnMissingBinaryError(error)) {
+			return {
+				errorCode: "CODEX_NOT_FOUND",
+				error: "Codex CLI not found. Install it and run `codex login`.",
+			};
+		}
+		return {
+			errorCode: "REWRITE_FAILED",
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
+
+	// Feed the prompt over stdin (no arg escaping), then close it so Codex
+	// stops waiting for input.
+	const stdin = proc.stdin as {
+		write(data: string): void;
+		end(): Promise<number> | number;
+	};
+	stdin.write(prompt);
+	await stdin.end();
+
+	const timeout = setTimeout(() => proc.kill(), 90_000);
+	const [stderr, exitCode] = await Promise.all([
+		new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
+		proc.exited,
+	]);
+	clearTimeout(timeout);
+
+	const cleanup = () => {
+		try {
+			rmSync(outPath, { force: true });
+		} catch {
+			// best-effort
+		}
+	};
+
+	if (exitCode !== 0) {
+		cleanup();
+		return {
+			errorCode: "REWRITE_FAILED",
+			error: `Codex exited with code ${exitCode}\n${stderr
+				.split("\n")
+				.slice(-5)
+				.join("\n")}`,
+		};
+	}
+
+	let raw = "";
+	try {
+		raw = readFileSync(outPath, "utf8");
+	} catch {
+		// no output file written
+	}
+	cleanup();
+
+	const caption = raw
+		.trim()
+		.replace(/^["'`]+|["'`]+$/g, "")
+		.trim();
+	if (!caption) {
+		return { errorCode: "REWRITE_FAILED", error: "Codex returned an empty caption" };
+	}
+	return { caption };
 }
 
 async function runDownload({ job }: { job: Job }): Promise<void> {
@@ -262,6 +396,31 @@ const server = Bun.serve({
 			jobs.set(id, job);
 			runDownload({ job });
 			return json({ request, body: { id }, status: 201 });
+		}
+
+		if (request.method === "POST" && pathname === "/rewrite") {
+			let title: unknown;
+			try {
+				({ title } = (await request.json()) as { title?: unknown });
+			} catch {
+				return json({ request, body: { error: "Invalid JSON" }, status: 400 });
+			}
+			if (typeof title !== "string" || !title.trim()) {
+				return json({
+					request,
+					body: { error: "A non-empty title is required" },
+					status: 400,
+				});
+			}
+			const result = await rewriteCaption({ title: title.trim() });
+			if (result.caption) {
+				return json({ request, body: { caption: result.caption } });
+			}
+			return json({
+				request,
+				body: { error: result.error, errorCode: result.errorCode },
+				status: result.errorCode === "CODEX_NOT_FOUND" ? 503 : 502,
+			});
 		}
 
 		const jobMatch = pathname.match(/^\/jobs\/([\w-]+)(\/file)?$/);

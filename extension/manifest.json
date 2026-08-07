@@ -1,0 +1,35 @@
+{
+	"manifest_version": 3,
+	"name": "OpenClip for X",
+	"version": "0.1.0",
+	"description": "Turn tweets into TikToks — pick an OpenClip template right on x.com and auto-export in the background.",
+	"permissions": ["storage", "tabs", "scripting"],
+	"host_permissions": [
+		"http://localhost:3000/*",
+		"http://127.0.0.1:3000/*",
+		"http://localhost:8765/*",
+		"http://127.0.0.1:8765/*"
+	],
+	"background": {
+		"service_worker": "background.js"
+	},
+	"content_scripts": [
+		{
+			"matches": ["https://x.com/*", "https://twitter.com/*"],
+			"js": ["content/twitter.js"],
+			"css": ["content/twitter.css"],
+			"run_at": "document_idle"
+		},
+		{
+			"matches": [
+				"http://localhost:3000/x-bridge*",
+				"http://127.0.0.1:3000/x-bridge*"
+			],
+			"js": ["content/bridge-relay.js"],
+			"run_at": "document_start"
+		}
+	],
+	"action": {
+		"default_title": "OpenClip for X"
+	}
+}

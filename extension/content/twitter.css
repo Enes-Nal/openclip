@@ -1,0 +1,36 @@
+/* The "Clip" action button injected into each video tweet's action bar.
+   Styled to match X's own action buttons (muted, circular hover), turning the
+   OpenClip primary blue on hover. */
+
+.openclip-clip-btn {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	margin-left: 4px;
+	cursor: pointer;
+	color: rgb(113, 118, 123); /* X's muted action color */
+	-webkit-user-select: none;
+	user-select: none;
+}
+
+.openclip-clip-btn__hit {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 34px;
+	height: 34px;
+	border-radius: 9999px;
+	transition:
+		color 0.15s ease,
+		background-color 0.15s ease;
+}
+
+.openclip-clip-btn:hover .openclip-clip-btn__hit,
+.openclip-clip-btn:focus-visible .openclip-clip-btn__hit {
+	color: hsl(200, 90%, 52%);
+	background-color: hsla(200, 90%, 52%, 0.1);
+}
+
+.openclip-clip-btn:focus-visible {
+	outline: none;
+}

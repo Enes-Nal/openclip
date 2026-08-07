@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    body::Body,
-    extract::{Path, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -98,6 +98,39 @@ fn downloads_dir() -> PathBuf {
     std::env::temp_dir().join("opencut-downloads")
 }
 
+/// Where auto-exported clips are saved (the x.com extension writes here, and a
+/// future upload-queue feature reads from here). Overridable via env var;
+/// defaults to `<home>/.opencut/clips`.
+fn clips_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OPENCUT_CLIPS_DIR") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".opencut").join("clips")
+}
+
+/// Strip any directory components and characters that are illegal in filenames
+/// so a caller can never write outside `clips_dir()`.
+fn sanitize_clip_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').to_string();
+    if trimmed.is_empty() {
+        format!("clip-{}.mp4", uuid::Uuid::new_v4())
+    } else if trimmed.to_ascii_lowercase().ends_with(".mp4") {
+        trimmed
+    } else {
+        format!("{trimmed}.mp4")
+    }
+}
+
 fn job_file_path(id: &str) -> PathBuf {
     downloads_dir().join(format!("{id}.mp4"))
 }
@@ -139,6 +172,15 @@ async fn run_server() {
         .route("/jobs/:id", get(get_job).options(preflight))
         .route("/jobs/:id/file", get(get_job_file).options(preflight))
         .route("/rewrite", post(rewrite).options(preflight))
+        // Auto-exported clips (e.g. from the x.com Chrome extension) land here.
+        // Videos are far bigger than axum's 2 MB default, so lift the limit.
+        .route(
+            "/save",
+            post(save_clip)
+                .options(preflight)
+                .layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
+        )
+        .route("/clips", get(list_clips).options(preflight))
         .with_state(state);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], PORT));
@@ -324,6 +366,104 @@ async fn rewrite(headers: HeaderMap, body: String) -> Response {
             json!({ "error": message, "errorCode": "REWRITE_FAILED" }),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-exported clip storage
+// ---------------------------------------------------------------------------
+
+/// Save a finished clip. The raw MP4 bytes are the request body; the desired
+/// file name comes from the `X-Clip-Name` header (falls back to a random name).
+/// A unique suffix is added if the name already exists so nothing is clobbered.
+async fn save_clip(headers: HeaderMap, body: Bytes) -> Response {
+    if body.is_empty() {
+        return cors_json(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Empty clip body" }),
+        );
+    }
+
+    let requested = headers
+        .get("x-clip-name")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("clip.mp4");
+    let name = sanitize_clip_name(&percent_decode(requested));
+
+    let dir = clips_dir();
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        return cors_json(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": format!("Could not create clips dir: {err}") }),
+        );
+    }
+
+    // Avoid overwriting an existing clip with the same name.
+    let mut target = dir.join(&name);
+    if target.exists() {
+        let stem = name.strip_suffix(".mp4").unwrap_or(&name);
+        let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+        target = dir.join(format!("{stem}-{suffix}.mp4"));
+    }
+
+    match tokio::fs::write(&target, &body).await {
+        Ok(()) => cors_json(
+            &headers,
+            StatusCode::CREATED,
+            json!({
+                "ok": true,
+                "name": target.file_name().and_then(|n| n.to_str()).unwrap_or(&name),
+                "path": target.to_string_lossy(),
+                "bytes": body.len(),
+            }),
+        ),
+        Err(err) => cors_json(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": format!("Failed to write clip: {err}") }),
+        ),
+    }
+}
+
+/// List saved clips (newest first). Used by the future upload-queue feature and
+/// handy for verifying `/save`.
+async fn list_clips(headers: HeaderMap) -> Response {
+    let dir = clips_dir();
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        // No dir yet just means nothing has been saved.
+        Err(_) => return cors_json(&headers, StatusCode::OK, json!({ "clips": [] })),
+    };
+
+    let mut clips: Vec<serde_json::Value> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
+            continue;
+        }
+        let metadata = entry.metadata().await.ok();
+        let bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        clips.push(json!({
+            "name": entry.file_name().to_string_lossy(),
+            "path": path.to_string_lossy(),
+            "bytes": bytes,
+            "modifiedMs": modified,
+        }));
+    }
+    clips.sort_by(|a, b| {
+        let am = a.get("modifiedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let bm = b.get("modifiedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+        bm.cmp(&am)
+    });
+
+    cors_json(&headers, StatusCode::OK, json!({ "clips": clips }))
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +784,28 @@ fn parse_progress(line: &str) -> Option<f64> {
 
 fn is_valid_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Decode `%XX` percent-encoding (UTF-8) — the client percent-encodes the clip
+/// name so unicode titles survive the latin-1 HTTP header. Invalid sequences are
+/// passed through unchanged so this never panics on malformed input.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn is_local_origin(origin: &str) -> bool {

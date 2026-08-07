@@ -15,13 +15,23 @@
  *
  * Start with: bun run download-server (requires yt-dlp on PATH)
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseProgressLine } from "./download/parse";
 
 const PORT = 8765;
 const DOWNLOADS_DIR = join(tmpdir(), "opencut-downloads");
+/** Auto-exported clips (x.com extension writes here; upload-queue reads here). */
+const CLIPS_DIR =
+	process.env.OPENCUT_CLIPS_DIR || join(homedir(), ".opencut", "clips");
 const YTDLP_FORMAT =
 	"bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best";
 
@@ -341,6 +351,17 @@ function json({
 	});
 }
 
+/** Strip directory components / illegal chars so writes stay inside CLIPS_DIR. */
+function sanitizeClipName({ name }: { name: string }): string {
+	const base = name.split(/[\\/]/).pop() ?? name;
+	const cleaned = base
+		.replace(/[\\/:*?"<>|]/g, "")
+		.trim()
+		.replace(/^\.+/, "");
+	if (!cleaned) return `clip-${crypto.randomUUID()}.mp4`;
+	return cleaned.toLowerCase().endsWith(".mp4") ? cleaned : `${cleaned}.mp4`;
+}
+
 function isValidHttpUrl({ url }: { url: string }): boolean {
 	try {
 		const parsed = new URL(url);
@@ -421,6 +442,70 @@ const server = Bun.serve({
 				body: { error: result.error, errorCode: result.errorCode },
 				status: result.errorCode === "CODEX_NOT_FOUND" ? 503 : 502,
 			});
+		}
+
+		// Save a finished clip (raw MP4 body, name in X-Clip-Name header).
+		if (request.method === "POST" && pathname === "/save") {
+			const bytes = new Uint8Array(await request.arrayBuffer());
+			if (bytes.byteLength === 0) {
+				return json({
+					request,
+					body: { error: "Empty clip body" },
+					status: 400,
+				});
+			}
+			let rawName = request.headers.get("x-clip-name") ?? "clip.mp4";
+			try {
+				rawName = decodeURIComponent(rawName);
+			} catch {
+				// Leave as-is if it isn't valid percent-encoding.
+			}
+			const name = sanitizeClipName({ name: rawName });
+			mkdirSync(CLIPS_DIR, { recursive: true });
+			let target = join(CLIPS_DIR, name);
+			if (await Bun.file(target).exists()) {
+				const stem = name.replace(/\.mp4$/i, "");
+				target = join(CLIPS_DIR, `${stem}-${crypto.randomUUID().slice(0, 8)}.mp4`);
+			}
+			await Bun.write(target, bytes);
+			return json({
+				request,
+				body: {
+					ok: true,
+					name: target.split(/[\\/]/).pop(),
+					path: target,
+					bytes: bytes.byteLength,
+				},
+				status: 201,
+			});
+		}
+
+		// List saved clips (newest first).
+		if (request.method === "GET" && pathname === "/clips") {
+			let clips: Array<{
+				name: string;
+				path: string;
+				bytes: number;
+				modifiedMs: number;
+			}> = [];
+			try {
+				clips = readdirSync(CLIPS_DIR)
+					.filter((file) => file.toLowerCase().endsWith(".mp4"))
+					.map((file) => {
+						const full = join(CLIPS_DIR, file);
+						const stat = statSync(full);
+						return {
+							name: file,
+							path: full,
+							bytes: stat.size,
+							modifiedMs: stat.mtimeMs,
+						};
+					})
+					.sort((a, b) => b.modifiedMs - a.modifiedMs);
+			} catch {
+				// No dir yet -> no clips.
+			}
+			return json({ request, body: { clips } });
 		}
 
 		const jobMatch = pathname.match(/^\/jobs\/([\w-]+)(\/file)?$/);

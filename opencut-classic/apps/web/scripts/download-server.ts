@@ -32,6 +32,9 @@ const DOWNLOADS_DIR = join(tmpdir(), "opencut-downloads");
 /** Auto-exported clips (x.com extension writes here; upload-queue reads here). */
 const CLIPS_DIR =
 	process.env.OPENCUT_CLIPS_DIR || join(homedir(), ".opencut", "clips");
+/** Global template store (shared by the editor and the x.com extension). */
+const TEMPLATES_DIR =
+	process.env.OPENCUT_TEMPLATES_DIR || join(homedir(), ".opencut", "templates");
 const YTDLP_FORMAT =
 	"bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best";
 
@@ -328,7 +331,7 @@ function corsHeaders({ request }: { request: Request }): HeadersInit {
 	const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
 	return {
 		"Access-Control-Allow-Origin": isLocal ? origin : "null",
-		"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+		"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
 		"Access-Control-Allow-Headers": "Content-Type",
 	};
 }
@@ -349,6 +352,11 @@ function json({
 			...corsHeaders({ request }),
 		},
 	});
+}
+
+/** Keep only filename-safe chars so a template id can't escape TEMPLATES_DIR. */
+function sanitizeId({ id }: { id: string }): string {
+	return id.replace(/[^A-Za-z0-9_-]/g, "");
 }
 
 /** Strip directory components / illegal chars so writes stay inside CLIPS_DIR. */
@@ -506,6 +514,62 @@ const server = Bun.serve({
 				// No dir yet -> no clips.
 			}
 			return json({ request, body: { clips } });
+		}
+
+		// List all templates (global store).
+		if (request.method === "GET" && pathname === "/templates") {
+			let templates: unknown[] = [];
+			try {
+				templates = readdirSync(TEMPLATES_DIR)
+					.filter((file) => file.toLowerCase().endsWith(".json"))
+					.flatMap((file) => {
+						try {
+							return [JSON.parse(readFileSync(join(TEMPLATES_DIR, file), "utf8"))];
+						} catch {
+							return [];
+						}
+					});
+			} catch {
+				// No dir yet -> no templates.
+			}
+			return json({ request, body: { templates } });
+		}
+
+		// Save (create or overwrite) a template.
+		if (request.method === "POST" && pathname === "/templates") {
+			let template: { id?: unknown };
+			let raw: string;
+			try {
+				raw = await request.text();
+				template = JSON.parse(raw) as { id?: unknown };
+			} catch {
+				return json({ request, body: { error: "Invalid JSON" }, status: 400 });
+			}
+			const id = typeof template.id === "string" ? sanitizeId({ id: template.id }) : "";
+			if (!id) {
+				return json({
+					request,
+					body: { error: "Template must have a valid id" },
+					status: 400,
+				});
+			}
+			mkdirSync(TEMPLATES_DIR, { recursive: true });
+			writeFileSync(join(TEMPLATES_DIR, `${id}.json`), raw);
+			return json({ request, body: { ok: true, id: template.id }, status: 201 });
+		}
+
+		// Delete a template.
+		const templateMatch = pathname.match(/^\/templates\/(.+)$/);
+		if (request.method === "DELETE" && templateMatch) {
+			const id = sanitizeId({ id: decodeURIComponent(templateMatch[1]) });
+			if (id) {
+				try {
+					rmSync(join(TEMPLATES_DIR, `${id}.json`));
+				} catch {
+					// Already gone -> treat as success.
+				}
+			}
+			return json({ request, body: { ok: true } });
 		}
 
 		const jobMatch = pathname.match(/^\/jobs\/([\w-]+)(\/file)?$/);

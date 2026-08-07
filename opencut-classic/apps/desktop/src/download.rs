@@ -29,7 +29,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Serialize;
@@ -181,6 +181,20 @@ async fn run_server() {
                 .layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
         )
         .route("/clips", get(list_clips).options(preflight))
+        // Global template store (shared by the editor and the x.com extension so
+        // templates aren't trapped in one browser's IndexedDB). Thumbnails are
+        // embedded data URLs, so lift the body limit for saves.
+        .route(
+            "/templates",
+            get(list_templates)
+                .post(save_template)
+                .options(preflight)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/templates/:id",
+            delete(delete_template).options(preflight),
+        )
         .with_state(state);
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], PORT));
@@ -464,6 +478,102 @@ async fn list_clips(headers: HeaderMap) -> Response {
     });
 
     cors_json(&headers, StatusCode::OK, json!({ "clips": clips }))
+}
+
+// ---------------------------------------------------------------------------
+// Global template store
+// ---------------------------------------------------------------------------
+
+/// Where templates live so they're shared across the editor and the extension
+/// (instead of being stuck in one browser's IndexedDB). One JSON file per
+/// template, named `<id>.json`. Overridable via `OPENCUT_TEMPLATES_DIR`.
+fn templates_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OPENCUT_TEMPLATES_DIR") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".opencut").join("templates")
+}
+
+/// Template ids are UUIDs; keep only filename-safe chars so an id can never
+/// escape `templates_dir()`.
+fn sanitize_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
+async fn list_templates(headers: HeaderMap) -> Response {
+    let dir = templates_dir();
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(_) => return cors_json(&headers, StatusCode::OK, json!({ "templates": [] })),
+    };
+
+    let mut templates: Vec<serde_json::Value> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(text) = tokio::fs::read_to_string(&path).await {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                templates.push(value);
+            }
+        }
+    }
+
+    cors_json(&headers, StatusCode::OK, json!({ "templates": templates }))
+}
+
+async fn save_template(headers: HeaderMap, body: String) -> Response {
+    let value = match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return cors_json(&headers, StatusCode::BAD_REQUEST, json!({ "error": "Invalid JSON" }));
+        }
+    };
+
+    let id = value.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let safe = sanitize_id(id);
+    if safe.is_empty() {
+        return cors_json(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "Template must have a valid id" }),
+        );
+    }
+
+    let dir = templates_dir();
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        return cors_json(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": format!("Could not create templates dir: {err}") }),
+        );
+    }
+
+    match tokio::fs::write(dir.join(format!("{safe}.json")), body.as_bytes()).await {
+        Ok(()) => cors_json(&headers, StatusCode::CREATED, json!({ "ok": true, "id": id })),
+        Err(err) => cors_json(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": format!("Failed to write template: {err}") }),
+        ),
+    }
+}
+
+async fn delete_template(headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let safe = sanitize_id(&id);
+    if safe.is_empty() {
+        return cors_json(&headers, StatusCode::BAD_REQUEST, json!({ "error": "Invalid id" }));
+    }
+    let _ = tokio::fs::remove_file(templates_dir().join(format!("{safe}.json"))).await;
+    cors_json(&headers, StatusCode::OK, json!({ "ok": true }))
 }
 
 // ---------------------------------------------------------------------------
@@ -844,7 +954,7 @@ fn apply_cors(response_headers: &mut HeaderMap, request_headers: &HeaderMap) {
     );
     response_headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, OPTIONS"),
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
     );
     response_headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,

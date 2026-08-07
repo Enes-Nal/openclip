@@ -332,7 +332,7 @@ function corsHeaders({ request }: { request: Request }): HeadersInit {
 	return {
 		"Access-Control-Allow-Origin": isLocal ? origin : "null",
 		"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-		"Access-Control-Allow-Headers": "Content-Type",
+		"Access-Control-Allow-Headers": "Content-Type, X-Clip-Name",
 	};
 }
 

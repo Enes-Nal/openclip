@@ -958,7 +958,7 @@ fn apply_cors(response_headers: &mut HeaderMap, request_headers: &HeaderMap) {
     );
     response_headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type"),
+        HeaderValue::from_static("Content-Type, X-Clip-Name"),
     );
 }
 

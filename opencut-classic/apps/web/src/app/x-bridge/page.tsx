@@ -24,6 +24,11 @@ import {
 	getExportMimeType,
 } from "@/export";
 import { DEFAULT_EXPORT_OPTIONS } from "@/export/defaults";
+import { loadFontAtlas } from "@/fonts/google-fonts";
+import {
+	initializeGpuRenderer,
+	isGpuAvailable,
+} from "@/services/renderer/gpu-renderer";
 import {
 	fetchJobFile,
 	getJob,
@@ -327,7 +332,13 @@ async function commit({
 		});
 
 		const editor = EditorCore.getInstance();
+		// The editor UI normally does this on mount; the headless bridge must do
+		// it too or the compositor throws "GPU context not initialized". Falls
+		// back to degraded (CPU) rendering when WebGPU is unavailable.
+		await initializeGpuRenderer();
+		editor.renderer.setDegraded(!isGpuAvailable());
 		await editor.project.loadProject({ id: projectId });
+		await loadFontAtlas();
 		const active = editor.project.getActiveOrNull();
 		if (!active) throw new Error("Project failed to load for export");
 

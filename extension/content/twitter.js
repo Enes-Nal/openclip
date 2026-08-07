@@ -103,6 +103,11 @@
 	function closePopup() {
 		if (!current) return;
 		try {
+			current.cleanup?.();
+		} catch {
+			/* ignore */
+		}
+		try {
 			current.port.disconnect();
 		} catch {
 			/* ignore */
@@ -197,6 +202,7 @@
 			}
 			for (const tpl of templates) {
 				const cell = document.createElement("button");
+				cell.type = "button";
 				cell.className = "cell";
 				cell.dataset.id = tpl.id;
 				const thumb = tpl.thumbnail
@@ -305,19 +311,36 @@
 		setStatus("Starting…");
 		setBar(0);
 
-		// Interactions
-		els.close.addEventListener("click", closePopup);
-		els.cancel.addEventListener("click", closePopup);
-		els.overlay.addEventListener("click", (event) => {
-			if (event.target === els.overlay) closePopup();
-		});
+		// Interactions. Use one delegated, capture-phase listener on the shadow
+		// root (matched via composedPath so clicks on inner text/icons count) and
+		// stop propagation so x.com's own document-level handlers can't swallow or
+		// hijack the click. This is more robust than per-button listeners.
+		const hasClass = (event, cls) =>
+			event.composedPath().some((el) => el.classList?.contains(cls));
+
+		root.addEventListener(
+			"click",
+			(event) => {
+				if (hasClass(event, "close") || hasClass(event, "cancel")) {
+					event.preventDefault();
+					event.stopPropagation();
+					closePopup();
+				} else if (event.target === els.overlay) {
+					closePopup();
+				}
+			},
+			true,
+		);
+
 		document.addEventListener("keydown", onEsc, true);
 		function onEsc(event) {
 			if (event.key === "Escape") {
 				closePopup();
-				document.removeEventListener("keydown", onEsc, true);
 			}
 		}
+		// Let closePopup() tear down the document-level Esc listener too.
+		current.cleanup = () =>
+			document.removeEventListener("keydown", onEsc, true);
 
 		els.export.addEventListener("click", () => {
 			if (els.export.disabled) return;
@@ -348,7 +371,7 @@
 					<div class="title">
 						<span class="dot"></span> Clip to TikTok
 					</div>
-					<button class="close" aria-label="Close">✕</button>
+					<button type="button" class="close" aria-label="Close">✕</button>
 				</div>
 
 				<div class="status">Starting…</div>
@@ -370,8 +393,8 @@
 				<div class="error"></div>
 
 				<div class="foot">
-					<button class="cancel">Cancel</button>
-					<button class="export" disabled>Export</button>
+					<button type="button" class="cancel">Cancel</button>
+					<button type="button" class="export" disabled>Export</button>
 				</div>
 			</div>
 		</div>`;

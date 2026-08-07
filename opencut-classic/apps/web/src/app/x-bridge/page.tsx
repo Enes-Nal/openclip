@@ -45,13 +45,69 @@ const BRIDGE_SOURCE = "openclip-x-bridge";
 const POLL_INTERVAL_MS = 500;
 
 interface PreparedJob {
+	url: string;
 	file: File;
 	title: string;
 	caption: string;
+	fellBack: boolean;
 }
 
 /** Files downloaded during PREPARE, held until the matching COMMIT arrives. */
 const preparedJobs = new Map<string, PreparedJob>();
+
+/**
+ * Cache of finished PREPAREs keyed by tweet URL, so clicking the same tweet
+ * again reuses the already-downloaded video + caption instead of re-running
+ * yt-dlp and Codex. Bounded so a long session can't grow memory without limit.
+ */
+const preparedByUrl = new Map<string, PreparedJob>();
+const MAX_CACHED_URLS = 15;
+
+/** Canonical tweet key: drop query/hash so `?s=20` variants share a cache entry. */
+function tweetKey(url: string): string {
+	try {
+		const parsed = new URL(url);
+		return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "").toLowerCase();
+	} catch {
+		return url.trim().toLowerCase();
+	}
+}
+
+function rememberPrepared(job: PreparedJob): void {
+	const key = tweetKey(job.url);
+	preparedByUrl.delete(key);
+	preparedByUrl.set(key, job);
+	while (preparedByUrl.size > MAX_CACHED_URLS) {
+		const oldest = preparedByUrl.keys().next().value;
+		if (oldest === undefined) break;
+		preparedByUrl.delete(oldest);
+	}
+}
+
+/** Persisted caption cache — survives bridge reloads so Codex isn't re-run. */
+const CAPTION_KEY_PREFIX = "opencut:x-caption:";
+
+function loadCachedCaption(url: string): string | null {
+	try {
+		return sessionStorage.getItem(CAPTION_KEY_PREFIX + tweetKey(url));
+	} catch {
+		return null;
+	}
+}
+
+function saveCachedCaption({
+	url,
+	caption,
+}: {
+	url: string;
+	caption: string;
+}): void {
+	try {
+		sessionStorage.setItem(CAPTION_KEY_PREFIX + tweetKey(url), caption);
+	} catch {
+		// storage full / unavailable — caching is best-effort.
+	}
+}
 
 export default function XBridgePage() {
 	const [log, setLog] = useState<string[]>([]);
@@ -201,6 +257,28 @@ async function prepare({
 		reply({ type: "PREPARE_ERROR", reqId, message: "Missing tweet URL" });
 		return;
 	}
+
+	const jobKey =
+		typeof reqId === "string" ? reqId : Math.random().toString(36).slice(2);
+
+	// Already downloaded + captioned this tweet this session? Reuse it — no
+	// second yt-dlp run, no second Codex call.
+	const cached = preparedByUrl.get(tweetKey(tweetUrl));
+	if (cached) {
+		preparedJobs.set(jobKey, cached);
+		reply({
+			type: "PREPARE_DONE",
+			reqId,
+			jobKey,
+			title: cached.title,
+			caption: cached.caption,
+			fellBack: cached.fellBack,
+			cached: true,
+		});
+		note(`Reused cached clip "${cached.title}".`);
+		return;
+	}
+
 	note(`Preparing ${tweetUrl}`);
 
 	let jobId: string;
@@ -274,12 +352,23 @@ async function prepare({
 		return;
 	}
 
-	reply({ type: "PREPARE_PROGRESS", reqId, stage: "rewrite", title });
-	const { caption, fellBack } = await rewriteTitle({ title });
+	// Reuse a previously-written caption for this tweet if we have one, so a
+	// bridge reload doesn't re-run Codex; otherwise rewrite and cache it.
+	let caption: string;
+	let fellBack: boolean;
+	const savedCaption = loadCachedCaption(tweetUrl);
+	if (savedCaption) {
+		caption = savedCaption;
+		fellBack = false;
+	} else {
+		reply({ type: "PREPARE_PROGRESS", reqId, stage: "rewrite", title });
+		({ caption, fellBack } = await rewriteTitle({ title }));
+		if (!fellBack) saveCachedCaption({ url: tweetUrl, caption });
+	}
 
-	const jobKey =
-		typeof reqId === "string" ? reqId : Math.random().toString(36).slice(2);
-	preparedJobs.set(jobKey, { file, title, caption });
+	const job: PreparedJob = { url: tweetUrl, file, title, caption, fellBack };
+	preparedJobs.set(jobKey, job);
+	rememberPrepared(job);
 
 	reply({
 		type: "PREPARE_DONE",
@@ -322,6 +411,13 @@ async function commit({
 		return;
 	}
 
+	// Remember the caption the user actually used, so re-clipping this tweet
+	// pre-fills their edit instead of the raw AI first draft.
+	if (caption) {
+		prepared.caption = caption;
+		saveCachedCaption({ url: prepared.url, caption });
+	}
+
 	note(`Exporting "${prepared.title}" with template "${template.name}"…`);
 	try {
 		const projectId = await createProjectFromTemplateFile({
@@ -351,14 +447,36 @@ async function commit({
 
 		let result: Awaited<ReturnType<typeof editor.project.export>>;
 		try {
-			result = await editor.project.export({
-				options: {
-					format: DEFAULT_EXPORT_OPTIONS.format,
-					quality: DEFAULT_EXPORT_OPTIONS.quality,
-					fps: active.settings.fps,
-					includeAudio: DEFAULT_EXPORT_OPTIONS.includeAudio ?? true,
-				},
+			// Backstop: if the render ever hangs (e.g. a throttled background tab),
+			// surface a clear error instead of an endless "Exporting…" spinner.
+			const EXPORT_TIMEOUT_MS = 4 * 60 * 1000;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeout = new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() =>
+						reject(
+							new Error(
+								"Export timed out. Keep the OpenClip bridge tab in the foreground if it stalls.",
+							),
+						),
+					EXPORT_TIMEOUT_MS,
+				);
 			});
+			try {
+				result = await Promise.race([
+					editor.project.export({
+						options: {
+							format: DEFAULT_EXPORT_OPTIONS.format,
+							quality: DEFAULT_EXPORT_OPTIONS.quality,
+							fps: active.settings.fps,
+							includeAudio: DEFAULT_EXPORT_OPTIONS.includeAudio ?? true,
+						},
+					}),
+					timeout,
+				]);
+			} finally {
+				if (timer) clearTimeout(timer);
+			}
 		} finally {
 			clearInterval(progressTimer);
 			editor.project.clearExportState();

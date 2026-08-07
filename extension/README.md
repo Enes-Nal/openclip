@@ -4,9 +4,10 @@ Turn a tweet into a TikTok without leaving x.com. Click **Clip** on any video
 tweet, pick an OpenClip template, review the AI caption, and the clip renders +
 saves in the background.
 
-This is **functionality #1**. The upload flow (a popup on TikTok Studio /
-Instagram / YouTube Studio that uploads your saved clips) is planned but not
-built yet.
+That's **functionality #1**. **Functionality #2** closes the loop: on TikTok
+Studio / YouTube Studio / Instagram, a floating **Clips** panel lets you pick
+your auto-exported clips and drop them straight into the page's uploader — see
+[Upload queue](#upload-queue-functionality-2) below.
 
 ## How it works
 
@@ -71,6 +72,44 @@ You also need, on your PATH:
 The first time, a pinned **OpenClip bridge** tab opens automatically — leave it
 open; it's what does the rendering. You can ignore it.
 
+## Upload queue (functionality #2)
+
+Once you've clipped a few tweets, post them without hunting through folders. On
+**TikTok Studio**, **YouTube Studio**, or **Instagram**, a small **Clips** pill
+floats in the bottom-right corner.
+
+1. Click the **Clips** pill to open the panel. It lists every clip in
+   `~/.opencut/clips`, newest first.
+2. Select one or more clips (click a tile; **Select all** is in the toolbar).
+3. Click **Send to uploader**. The clip is injected straight into the page's
+   file picker — no OS file dialog, no dragging.
+   - If the page's uploader field can't be found (e.g. the upload dialog isn't
+     open yet), it **falls back to downloading** the clip so you can drag it in.
+     Open the platform's upload dialog first, then hit **Send** again to inject
+     directly. **Download** always saves the selected clips regardless.
+4. Sent clips get a **✓ Uploaded** badge so you know what you've already posted.
+   The file stays in `~/.opencut/clips` (nothing is deleted); click the badge to
+   toggle it back.
+
+### How it works
+
+The panel can't read the local save-server itself — a content script's `fetch`
+is bound to the page's `https` origin and gets blocked by CORS / mixed-content.
+So the panel asks the **background worker** (whose `localhost` host-permissions
+let it fetch freely), which proxies the OpenClip save-server:
+
+```
+Clips panel  ──LIST_CLIPS / FETCH_CLIP──►  background worker
+                                                │
+                                                ▼
+                       http://localhost:8765  →  GET /clips        (list)
+                                                  GET /clips/:name  (bytes)
+```
+
+The bytes come back base64-encoded; the panel rebuilds the `File` and sets it on
+the page's `<input type="file">`. Uploaded state is kept in
+`chrome.storage.local`.
+
 ## Configuration
 
 Defaults are hardcoded for local dev:
@@ -92,6 +131,11 @@ Defaults are hardcoded for local dev:
   ignore it and edit the caption by hand in the popup.
 - **Export failed** — open the pinned bridge tab (`/x-bridge`); its on-page log
   and the DevTools console show the error.
+- **Upload panel says "Couldn't reach OpenClip"** — the save-server isn't
+  running on `localhost:8765`. Start the desktop app or `bun run download-server`.
+- **Send to uploader downloaded instead of injecting** — the page's file input
+  wasn't on the page yet. Open the platform's upload dialog first, then hit
+  **Send** again.
 
 ## Files
 
@@ -100,10 +144,15 @@ extension/
   manifest.json           MV3 manifest
   background.js           routes popup ⇄ bridge tab; keeps the bridge alive
   content/
-    twitter.js            Clip button injection + OpenClip-styled popup
+    twitter.js            Clip button injection + OpenClip-styled popup (func #1)
     twitter.css           button styling (blends into X's action bar)
     bridge-relay.js       relays messages on the /x-bridge tab
+    upload.js             upload-queue panel on TikTok/YouTube/Instagram (func #2)
 ```
+
+The `/clips` list and `/clips/:name` file endpoints the upload queue reads live
+in `apps/desktop/src/download.rs` (Rust) and
+`apps/web/scripts/download-server.ts` (Bun).
 
 The bridge page itself lives in the app at
 `opencut-classic/apps/web/src/app/x-bridge/page.tsx`, and the `/save` + `/clips`

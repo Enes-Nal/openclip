@@ -27,6 +27,15 @@
 			],
 			"js": ["content/bridge-relay.js"],
 			"run_at": "document_start"
+		},
+		{
+			"matches": [
+				"https://www.tiktok.com/*",
+				"https://studio.youtube.com/*",
+				"https://www.instagram.com/*"
+			],
+			"js": ["content/upload.js"],
+			"run_at": "document_idle"
 		}
 	],
 	"action": {

@@ -221,3 +221,79 @@ function errorTypeFor(requestType) {
 	if (requestType === "COMMIT") return "COMMIT_ERROR";
 	return "ERROR";
 }
+
+// ---------------------------------------------------------------------------
+// Upload queue (functionality #2)
+//
+// The upload panel (content/upload.js) runs on TikTok / YouTube Studio /
+// Instagram. It can't fetch the local OpenClip save-server directly — a content
+// script's fetch is bound to the page's https origin, so it hits CORS and mixed-
+// content walls. This worker can, though: its localhost host_permissions let it
+// fetch localhost freely. So the panel asks us for the clip list + bytes over a
+// one-shot message, and we proxy the save-server.
+// ---------------------------------------------------------------------------
+
+const SAVE_SERVER = "http://localhost:8765";
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+	if (!message || typeof message.type !== "string") return;
+
+	if (message.type === "LIST_CLIPS") {
+		listClips()
+			.then(sendResponse)
+			.catch((error) => sendResponse({ ok: false, error: describe(error) }));
+		return true; // keep the message channel open for the async reply
+	}
+
+	if (message.type === "FETCH_CLIP") {
+		fetchClip(message.name)
+			.then(sendResponse)
+			.catch((error) => sendResponse({ ok: false, error: describe(error) }));
+		return true;
+	}
+});
+
+async function listClips() {
+	let res;
+	try {
+		res = await fetch(`${SAVE_SERVER}/clips`);
+	} catch {
+		return { ok: false, error: UNREACHABLE };
+	}
+	if (!res.ok) return { ok: false, error: `OpenClip responded ${res.status}.` };
+	const data = await res.json();
+	return { ok: true, clips: Array.isArray(data.clips) ? data.clips : [] };
+}
+
+async function fetchClip(name) {
+	if (typeof name !== "string" || !name) {
+		return { ok: false, error: "No clip name given." };
+	}
+	let res;
+	try {
+		res = await fetch(`${SAVE_SERVER}/clips/${encodeURIComponent(name)}`);
+	} catch {
+		return { ok: false, error: UNREACHABLE };
+	}
+	if (!res.ok) return { ok: false, error: `OpenClip responded ${res.status}.` };
+	const buffer = await res.arrayBuffer();
+	return { ok: true, name, mime: "video/mp4", base64: toBase64(buffer) };
+}
+
+const UNREACHABLE =
+	"Couldn’t reach OpenClip. Make sure the app (or the download server on localhost:8765) is running.";
+
+function describe(error) {
+	return String((error && error.message) || error);
+}
+
+/** Base64-encode an ArrayBuffer in chunks (the whole clip rides one message). */
+function toBase64(buffer) {
+	const bytes = new Uint8Array(buffer);
+	let binary = "";
+	const CHUNK = 0x8000;
+	for (let i = 0; i < bytes.length; i += CHUNK) {
+		binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+	}
+	return btoa(binary);
+}

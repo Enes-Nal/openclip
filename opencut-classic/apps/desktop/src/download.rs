@@ -181,6 +181,7 @@ async fn run_server() {
                 .layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
         )
         .route("/clips", get(list_clips).options(preflight))
+        .route("/clips/:name", get(get_clip).options(preflight))
         // Global template store (shared by the editor and the x.com extension so
         // templates aren't trapped in one browser's IndexedDB). Thumbnails are
         // embedded data URLs, so lift the body limit for saves.
@@ -478,6 +479,23 @@ async fn list_clips(headers: HeaderMap) -> Response {
     });
 
     cors_json(&headers, StatusCode::OK, json!({ "clips": clips }))
+}
+
+/// Serve a saved clip's bytes so the upload-queue extension can fetch it.
+async fn get_clip(headers: HeaderMap, Path(name): Path<String>) -> Response {
+    let safe = sanitize_clip_name(&percent_decode(&name));
+    let path = clips_dir().join(&safe);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let mut response = Response::new(Body::from(bytes));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            apply_cors(response.headers_mut(), &headers);
+            response
+        }
+        Err(_) => cors_json(&headers, StatusCode::NOT_FOUND, json!({ "error": "Clip not found" })),
+    }
 }
 
 // ---------------------------------------------------------------------------

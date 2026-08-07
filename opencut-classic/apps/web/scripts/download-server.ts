@@ -516,6 +516,28 @@ const server = Bun.serve({
 			return json({ request, body: { clips } });
 		}
 
+		// Serve a saved clip's bytes (the upload-queue extension fetches these).
+		const clipFileMatch = pathname.match(new RegExp("^/clips/(.+)$"));
+		if (request.method === "GET" && clipFileMatch) {
+			let requested = clipFileMatch[1];
+			try {
+				requested = decodeURIComponent(requested);
+			} catch {
+				// Leave as-is if it isn't valid percent-encoding.
+			}
+			const name = sanitizeClipName({ name: requested });
+			const file = Bun.file(join(CLIPS_DIR, name));
+			if (!(await file.exists())) {
+				return json({ request, body: { error: "Clip not found" }, status: 404 });
+			}
+			return new Response(file, {
+				headers: {
+					"Content-Type": "video/mp4",
+					...corsHeaders({ request }),
+				},
+			});
+		}
+
 		// List all templates (global store).
 		if (request.method === "GET" && pathname === "/templates") {
 			let templates: unknown[] = [];
